@@ -1,7 +1,7 @@
 # PFS LAM1D QA
 
-Quality-assurance tool for PFS/Subaru LAM1D (1D redshift pipeline) outputs.
-For one LAM1D run it reads the per-object FITS files and runs two QAs in a single pass:
+Quality-assurance tool for PFS/Subaru LAM1D (1D redshift pipeline) outputs.  
+For a given observing run it reads the per-object FITS files and runs two QAs in a single pass:
 
 - **Redshift QA (GALAXY / QSO):** cross-matches against a reference spectroscopic-redshift catalog.
 - **Stellar velocity QA (STAR):** cross-matches against a reference stellar radial-velocity catalog.
@@ -14,7 +14,7 @@ For each object the script reads from the LAM1D FITS file
 - **TARGET** — coordinates, object IDs, target type
 - **CLASSIFICATION** — best-fit class (`GALAXY`, `QSO`, `STAR`)
 - **GALAXY / QSO / STAR CANDIDATES** — redshifts / velocities, probabilities, emission-line fits
-  (the best candidate per object is selected by `cRank`)
+(the best candidate per object is selected by `cRank`)
 
 It then:
 
@@ -22,12 +22,12 @@ It then:
 2. **Redshift QA**
    - Cross-matches with the spec-z catalog (sky-coordinate matching).
    - Computes redshift match rates (`|Δz| ≤ z_limit_gal` for galaxies, `|Δz| ≤ z_limit_qso` for QSOs)
-     and classification match rates.
+    and classification match rates.
    - Writes a QA PDF: class-matched LAM1D vs catalog spec-z, and Δz vs r-band magnitude.
    - Selects representative *unmatched* objects using KMeans clustering and plots their spectra
-     (main panel plus four emission-line zooms).
+    (main panel plus four emission-line zooms).
 3. **Stellar velocity QA**
-   - Streams the RV catalog in chunks and cross-matches it with the LAM1D objects.
+   - Cross-matches with the RV catalog (sky-coordinate matching).
    - Keeps stars with catalog RV error `≤ cat_rv_err_max` and LAM1D class `STAR`.
    - Computes the velocity match rate (`|Δv| ≤ v_limit`), median Δv and NMAD.
    - Writes a QA PDF: LAM1D vs catalog radial velocity, and Δv vs r-band magnitude.
@@ -54,7 +54,7 @@ All outputs are written to `--qa_output_dir` (default: the current directory) an
 - `numpy`, `pandas`, `matplotlib`, `astropy`, `scipy`, `scikit-learn`
 - A spec-z catalog CSV with at least `ra`, `dec`, `z`, `zerr`, `spectype`, `mag_r`, `mag_err_r`
 - An RV catalog CSV with `source`, `id`, `gaia_source_id`, `ra`, `dec`, `rv`, `rv_err`, `rv_std`,
-  `n_obs`, `n_surveys`, `mag_g`, `mag_r`, `mag_z`, `mag_system`
+`n_obs`, `n_surveys`, `mag_g`, `mag_r`, `mag_z`, `mag_system`
 
 ## Usage
 
@@ -95,8 +95,8 @@ The catalog paths and QA limits are set in Step 1 at the top of [`1dQA.py`](1dQA
 stay the same between runs so that results are comparable:
 
 ```python
-specz_catalog_path = "/path/to/catalog_specz_master.csv"   # spec-z catalog (GALAXY/QSO)
-rv_catalog_path    = "/path/to/catalog_rv_master_v1.csv"   # stellar RV catalog
+specz_catalog_path = "/path/to/redshift/catalog"   # spec-z catalog (GALAXY/QSO)
+rv_catalog_path    = "/path/to/RV/catalog"   # stellar RV catalog
 matching_threshold_arcsec = 1.0   # sky cross-match radius (arcsec)
 z_limit_gal = 0.01                # max |Δz| for a GALAXY redshift match
 z_limit_qso = 0.02                # max |Δz| for a QSO redshift match
