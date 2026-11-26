@@ -1,6 +1,8 @@
 import pandas as pd
 from astropy.io import fits
 import os
+import sys
+import argparse
 import glob
 import re
 from astropy.coordinates import SkyCoord
@@ -13,16 +15,40 @@ from sklearn.cluster import KMeans
 from lsst.daf.butler import Butler
 from pfs.datamodel import PfsCoZCandidates
 
+# Redshift QA (GALAXY/QSO, spec-z catalog) and stellar velocity QA (STAR, RV catalog) in one run.
+
+sys.stdout.reconfigure(line_buffering=True)  # progress reaches the log immediately under nohup
+
 # --- Step 1: User-defined parameters ---
-lam1d_dir  = "/lfs_pfs/Subaru/PFS/1d/lam1d"          # root directory for LAM1D outputs
-run_name   = "S25"                                   # run name (e.g. S25A, run26)
-rerun      = "20260804"                              # rerun date tag S25
-lam1d_output_dir = "brn_400_960_output"              # exact LAM1D output directory name, such that: {lam1d_dir}/{run_name}/{rerun}/{lam1d_output_dir}
-specz_catalog_path = "/home/sali/1dval/catalog/catalog_specz_master.csv"  # reference spec-z catalog
+parser = argparse.ArgumentParser(description="Redshift (GALAXY/QSO) and stellar velocity (STAR) QA for LAM1D outputs.")
+parser.add_argument("--lam1d_dir", default="/lfs_pfs/Subaru/PFS/1d/lam1d",
+                    help="root directory for LAM1D outputs (default: %(default)s)")
+parser.add_argument("--run_name", default="run29",
+                    help="run name, e.g. S25, run29 (default: %(default)s)")
+parser.add_argument("--rerun", default="20260909",
+                    help="rerun date tag (default: %(default)s)")
+parser.add_argument("--lam1d_output_dir", default="brn_400_960_stellar_output",
+                    help="LAM1D output directory name under {lam1d_dir}/{run_name}/{rerun} (default: %(default)s)")
+parser.add_argument("--drp2d_dir", default="/lfs_pfs/Subaru/PFS/data/datastore_20260226",
+                    help="Butler repository for the corresponding 2D DRP data (default: %(default)s)")
+parser.add_argument("--qa_output_dir", default=".",
+                    help="directory where all QA outputs are saved, created if missing (default: current directory)")
+args = parser.parse_args()
+
+lam1d_dir  = args.lam1d_dir                          # root directory for LAM1D outputs
+run_name   = args.run_name                           # run name (e.g. S25, run29)
+rerun      = args.rerun                              # rerun date tag
+lam1d_output_dir = args.lam1d_output_dir             # exact LAM1D output directory name, such that: {lam1d_dir}/{run_name}/{rerun}/{lam1d_output_dir}
+drp2d_dir   = args.drp2d_dir                         # Butler repository location for corresponding 2D data (2D DRP datastore)
+qa_output_dir = args.qa_output_dir                   # directory where all QA outputs are saved
+specz_catalog_path = "/home/sali/1dval/catalog/catalog_specz_master.csv"  # reference spec-z catalog (GALAXY/QSO)
+rv_catalog_path    = "/home/sali/1dval/catalog/catalog_rv_master_v1.csv"  # stellar RV catalog from 02_merge_catalog_rv.py
 matching_threshold_arcsec = 1.0  # max separation for catalog cross-matching (arcsec)
 z_limit_gal = 0.01               # max |z_lam1d - z_catalog| for GALAXY redshift match
 z_limit_qso = 0.02               # max |z_lam1d - z_catalog| for QSO redshift match
-drp2d_dir   = "/lfs_pfs/Subaru/PFS/data/datastore_20260226"  # Butler repository location for corrsponding 2D data (2D DRP datastore)
+v_limit     = 15.0               # km/s; max |v_lam1d - v_catalog| for STAR velocity match
+cat_rv_err_max = 5.0             # km/s; stars with a larger catalog RV error are left out of the velocity QA
+sky_target_type = 2              # targetType of sky fibres (removed from everything)
 
 # --- Step 2: Derived parameters ---
 run_dir     = os.path.join(lam1d_dir, run_name, rerun, lam1d_output_dir)
@@ -30,15 +56,24 @@ run_tag     = f"{run_name}_{rerun}_{lam1d_output_dir}"
 collections = f"PFS/science/{run_name}/coadd.{rerun}"
 combination = f"{lam1d_output_dir.split('_')[0]}_{run_name}"
 repo        = drp2d_dir
-pdf_filename = f"{run_tag}_unmatched_spectra.pdf"
+os.makedirs(qa_output_dir, exist_ok=True)
+lam1d_csv          = os.path.join(qa_output_dir, f"{run_tag}_all_lam1d.csv")
+galqso_matched_csv = os.path.join(qa_output_dir, f"{run_tag}_galqso_catalog_matched.csv")
+galqso_qa_pdf      = os.path.join(qa_output_dir, f"{run_tag}_galqso_redshift_qa.pdf")
+galqso_spectra_pdf = os.path.join(qa_output_dir, f"{run_tag}_galqso_unmatched_spectra.pdf")
+star_matched_csv   = os.path.join(qa_output_dir, f"{run_tag}_star_catalog_matched.csv")
+star_qa_pdf        = os.path.join(qa_output_dir, f"{run_tag}_star_velocity_qa.pdf")
 N_UNMATCHED_SPECTRA = 10
 MEDIAN_FILTER_SIZE  = 1
 DPI = 300
 RASTER_ZORDER = 100  # above every artist, so points, lines, guides, and text are bitmaps
+PLOT_PERCENTILES = (0.1, 99.9)   # star plot axis ranges span these percentiles of the plotted values
 class_config = [
     ("GALAXY", "redshift_gal", z_limit_gal),
     ("QSO",    "redshift_qso", z_limit_qso),
 ]
+RV_CAT_COLS = ["source", "id", "gaia_source_id", "ra", "dec", "rv", "rv_err", "rv_std", "n_obs",
+               "n_surveys", "mag_g", "mag_r", "mag_z", "mag_system"]
 
 
 def rasterize_figure(fig=None):
@@ -92,7 +127,7 @@ for catid in catids:
     print(f"\nProcessing catid {catid}, found {len(base_dirs)} directories (in ascending order)")
 
     for base_dir in base_dirs:
-        fits_files = sorted(glob.glob(os.path.join(base_dir, '**', '*.fits'), recursive=True))
+        fits_files = sorted(glob.glob(os.path.join(base_dir, 'data', 'pfsCoZcandidates-*.fits')))
         if not fits_files:
             print(f"No FITS files found in {base_dir}")
             continue
@@ -136,467 +171,580 @@ for catid in catids:
         all_final_dfs.append(final_df)
 
 
-# --- Step 7: Combine and export ---
-have_data = bool(all_final_dfs)
-if have_data:
-    combined_df = pd.concat(all_final_dfs, ignore_index=True)
-    combined_df['obj_count'] = combined_df.groupby('catid').cumcount() + 1
-    combined_df.to_csv(f'{run_tag}_all_lam1d.csv', index=False)
-    del all_final_dfs
+# --- Step 7: Combine, remove sky fibres, and export ---
+if not all_final_dfs:
+    raise SystemExit("No data combined, all directories empty or missing FITS files.")
 
-    print(f"\nCombined file containing all objects from {run_tag} saved as {run_tag}_all_lam1d.csv")
-    total_objects = len(combined_df)
-    total_galaxy  = (combined_df['class'].str.upper() == 'GALAXY').sum()
-    total_qso     = (combined_df['class'].str.upper() == 'QSO').sum()
-    total_star    = (combined_df['class'].str.upper() == 'STAR').sum()
-    print("Counts:")
-    print("GALAXY:", total_galaxy)
-    print("QSO:",    total_qso)
-    print("STAR:",   total_star)
+df_lam1d = pd.concat(all_final_dfs, ignore_index=True)
+df_lam1d['obj_count'] = df_lam1d.groupby('catid').cumcount() + 1
+del all_final_dfs
 
-    with open(f"{run_tag}_summary_stats.txt", "w") as f:
-        f.write(f"{run_tag} statistics summary\n")
-        f.write(f"Total number of objects: {total_objects}\n")
-        f.write(f"Total number of GALAXY: {total_galaxy}\n")
-        f.write(f"Total number of QSO: {total_qso}\n")
-        f.write(f"Total number of STAR: {total_star}\n\n")
-else:
-    print("No data combined, all directories empty or missing FITS files.")
+n_lam_all = len(df_lam1d)
+df_lam1d  = df_lam1d[df_lam1d['targetType'] != sky_target_type].reset_index(drop=True)
+df_lam1d.to_csv(lam1d_csv, index=False)
+
+print(f"\n{run_tag}: {n_lam_all} objects, {len(df_lam1d)} after removing sky fibres, saved to {lam1d_csv}")
+print("Counts:")
+for class_name in ["GALAXY", "QSO", "STAR"]:
+    print(f"{class_name}:", (df_lam1d['class'].str.upper() == class_name).sum())
+
+coords_lam1d = SkyCoord(ra=df_lam1d["ra"].values * u.deg, dec=df_lam1d["dec"].values * u.deg)
 
 
-# --- Step 8: Catalog matching, summary, and plotting ---
-if have_data:
-    df_lam1d = combined_df
-    del combined_df
+# --- Step 8: Spec-z catalog matching (GALAXY/QSO) ---
+print(f"\nLoading spec-z catalog from {specz_catalog_path}")
+header = pd.read_csv(specz_catalog_path, nrows=0)
+need = {"ra", "dec", "z", "spectype"}
+if not need.issubset(header.columns):
+    raise SystemExit(f"Spec-z catalog missing required columns: {sorted(need - set(header.columns))}")
+dtype = {"id": str} if "id" in header.columns else None
+df_specz = pd.read_csv(specz_catalog_path, dtype=dtype, low_memory=False)
+print(f"  Spec-z catalog rows: {len(df_specz):,}")
 
-    print(f"Loading spec-z catalog from {specz_catalog_path}")
-    header = pd.read_csv(specz_catalog_path, nrows=0)
-    need = {"ra", "dec", "z", "spectype"}
-    if not need.issubset(header.columns):
-        raise SystemExit(f"Spec-z catalog missing required columns: {sorted(need - set(header.columns))}")
-    dtype = {"id": str} if "id" in header.columns else None
-    df_specz = pd.read_csv(specz_catalog_path, dtype=dtype, low_memory=False)
-    print(f"  Spec-z catalog rows: {len(df_specz):,}")
+coords_specz = SkyCoord(ra=df_specz["ra"].values * u.deg, dec=df_specz["dec"].values * u.deg)
+idx, sep2d, _ = coords_lam1d.match_to_catalog_sky(coords_specz)
+mask = sep2d < matching_threshold_arcsec * u.arcsec
 
-    coords_lam1d = SkyCoord(ra=df_lam1d["ra"].values * u.deg, dec=df_lam1d["dec"].values * u.deg)
-    coords_specz = SkyCoord(ra=df_specz["ra"].values * u.deg, dec=df_specz["dec"].values * u.deg)
+df_lam1d_match = df_lam1d[mask].reset_index(drop=True)
+df_specz_match = df_specz.iloc[idx[mask]].reset_index(drop=True)
+del df_specz, coords_specz
 
-    idx, sep2d, _ = coords_lam1d.match_to_catalog_sky(coords_specz)
-    mask = sep2d < matching_threshold_arcsec * u.arcsec
+df_matched = pd.concat([df_lam1d_match, df_specz_match], axis=1)
+df_matched.to_csv(galqso_matched_csv, index=False)
+print(f"Matched {len(df_matched)} objects with redshift catalog, saved to {galqso_matched_csv}")
 
-    df_lam1d_match = df_lam1d[mask].reset_index(drop=True)
-    df_specz_match = df_specz.iloc[idx[mask]].reset_index(drop=True)
+for class_name, redshift_col, z_limit in class_config:
+    df_class = df_matched[df_matched['class'].str.upper() == class_name]
+    n_total  = len(df_class)
+    if n_total == 0:
+        continue
+    n_match  = ((df_class[redshift_col] - df_class["z"]).abs() <= z_limit).sum()
+    n_type   = (df_class['spectype'].str.upper() == class_name).sum()
+    print(f"Total {class_name} objects matched with catalog (within {matching_threshold_arcsec} arcsec): {n_total}")
+    print(f"{class_name} objects with catalog redshift match (±{z_limit} difference): {n_match} out of {n_total} ({n_match / n_total * 100:.2f}%)")
+    print(f"{class_name} objects with catalog classification match: {n_type} of {n_total} ({n_type / n_total * 100:.1f}%)")
 
-    df_matched = pd.concat([df_lam1d_match, df_specz_match], axis=1)
-    df_matched.to_csv(f"{run_tag}_all_lam1d_catalog_matched.csv", index=False)
-    print(f"Matched {len(df_matched)} objects with redshift catalog, saved to {run_tag}_all_lam1d_catalog_matched.csv")
 
-    summary_lines = []
-    for class_name, redshift_col, z_limit in class_config:
-        df_class = df_matched[df_matched['class'].str.upper() == class_name]
-        n_total  = len(df_class)
-        if n_total == 0:
+# --- Step 9: Redshift QA plots ---
+def plot_comparison(df, class_name, redshift_col, z_limit, pdf):
+    diff            = df[redshift_col] - df["z"]
+    matched         = abs(diff) <= z_limit
+    df_matched_plot = df[matched]
+
+    n_total   = len(df)
+    n_match   = len(df_matched_plot)
+    pct_match = (n_match / n_total) * 100 if n_total > 0 else 0
+    n_type    = len(df[df['spectype'].str.upper() == class_name])
+    pct_type  = (n_type / n_total) * 100 if n_total > 0 else 0
+
+    # Restrict to classification-matched objects for redshift plot and stats
+    df_cls    = df[df['spectype'].str.upper() == class_name]
+    diff_cls  = df_cls[redshift_col] - df_cls["z"]
+    matched_cls = abs(diff_cls) <= z_limit
+    n_cls     = len(df_cls)
+    n_match_cls = matched_cls.sum()
+    pct_match_cls = (n_match_cls / n_cls) * 100 if n_cls > 0 else 0
+
+    plt.scatter(df_cls["z"], df_cls[redshift_col], s=2, color="red", alpha=0.6,
+                label=f"{class_name} Total No.={n_cls}")
+    plt.scatter(df_cls.loc[matched_cls.index[matched_cls], "z"],
+                df_cls.loc[matched_cls.index[matched_cls], redshift_col],
+                s=2, color="blue", alpha=0.6,
+                label=(f"{class_name} Redshift Match\nNo.={n_match_cls} ({pct_match_cls:.1f}%)\n|\u0394z| \u2264 {z_limit}"))
+
+    zmin = 0
+    zmax = df_cls["z"].max()
+    plt.plot([zmin, zmax], [zmin, zmax], "k--", lw=1)
+    plt.plot([zmin, zmax], [zmin + z_limit, zmax + z_limit], "k:", lw=1)
+    plt.plot([zmin, zmax], [zmin - z_limit, zmax - z_limit], "k:", lw=1)
+    plt.xlim(left=0)
+    plt.ylim(bottom=0)
+
+    plt.text(0.05, 0.95,
+             f'{class_name} Classification Match = {pct_type:.1f}%',
+             transform=plt.gca().transAxes, verticalalignment='top',
+             horizontalalignment='left', fontsize=9,
+             bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+
+    plt.xlabel("Catalog spec-z")
+    plt.ylabel("LAM1D spec-z")
+    plt.title(f"{class_name}: LAM1D vs Catalog Spectroscopic Redshift\n{run_tag}")
+    plt.grid(True)
+    plt.legend(loc="upper right")
+    plt.tight_layout()
+    rasterize_figure()
+    pdf.savefig(dpi=DPI, bbox_inches='tight')
+    plt.clf()
+
+
+def plot_dz_vs_mag(df, class_name, redshift_col, z_limit, pdf):
+    """Plot LAM1D-catalog Δz vs r-band magnitude with per-bin success rate at top."""
+    df = df.copy()
+
+    # Restrict to classification-matched objects (same as plot_comparison)
+    df = df[df['spectype'].str.upper() == class_name]
+
+    df['dz']        = pd.to_numeric(df[redshift_col], errors='coerce') - pd.to_numeric(df['z'], errors='coerce')
+    df['mag_r']     = pd.to_numeric(df['mag_r'],     errors='coerce')
+    df['mag_err_r'] = pd.to_numeric(df['mag_err_r'], errors='coerce')
+
+    # Overall stats — all class-matched objects with a valid Δz (before any mag cut)
+    df_dz_valid  = df.dropna(subset=['dz'])
+    n_all        = len(df_dz_valid)
+    n_match_all  = (df_dz_valid['dz'].abs() <= z_limit).sum()
+    pct_all      = (n_match_all / n_all * 100) if n_all > 0 else 0.0
+
+    df = df.dropna(subset=['dz', 'mag_r', 'mag_err_r'])
+    df = df[df['mag_err_r'] < 0.2]
+
+    if df.empty:
+        print(f"  No data with mag_r for {class_name}, skipping mag plot.")
+        return
+
+    matched = df['dz'].abs() <= z_limit
+
+    mag_min = np.floor(df['mag_r'].quantile(0.01))
+    mag_max = np.ceil(df['mag_r'].quantile(0.99))
+
+    # x-axis limits: actual data min/max, clamped to [10, 30]
+    xlim_min = max(np.floor(df['mag_r'].min()), 10)
+    xlim_max = min(np.ceil(df['mag_r'].max()),  30)
+
+    # Bins: lump <15 and >25 into single edge bins, per-mag in between
+    LUMP_LO, LUMP_HI = 15.0, 25.0
+    mid_bins = np.arange(LUMP_LO, LUMP_HI + 1, 1.0)   # [15,16,...,25]
+    # Full bin edges: xlim_min | 15 | 16 | ... | 25 | xlim_max
+    bin_edges = np.concatenate([[xlim_min], mid_bins, [xlim_max]])
+    bin_edges = np.unique(bin_edges)   # remove duplicates if xlim already at boundary
+
+    fig, ax = plt.subplots(figsize=(14, 7))
+
+    unmatch_color = 'red'
+    match_color   = 'steelblue'
+
+    ax.scatter(df.loc[~matched, 'mag_r'], df.loc[~matched, 'dz'],
+               s=6, alpha=0.6, color=unmatch_color)
+    ax.scatter(df.loc[matched,  'mag_r'], df.loc[matched,  'dz'],
+               s=6, color=match_color, alpha=0.5)
+
+    ax.axhline(0,        color='black', linestyle='--', linewidth=0.8)
+    ax.axhline(+z_limit, color='gray',  linestyle=':',  linewidth=1.0)
+    ax.axhline(-z_limit, color='gray',  linestyle=':',  linewidth=1.0)
+
+    for i in range(len(bin_edges) - 1):
+        lo, hi  = bin_edges[i], bin_edges[i+1]
+        mid     = (lo + hi) / 2.0
+        in_bin  = (df['mag_r'] >= lo) & (df['mag_r'] < hi)
+        n_bin   = in_bin.sum()
+        n_match = (in_bin & matched).sum()
+        rate    = (n_match / n_bin * 100) if n_bin > 0 else np.nan
+
+        ax.axvline(lo, color='gray', linestyle='--', linewidth=1.8, alpha=0.9)
+
+        if n_bin > 0:
+            label = f"Match={rate:.0f}%\n(N={n_bin})"
+            ax.text(mid, 1.02, label, transform=ax.get_xaxis_transform(),
+                    ha='center', va='bottom', fontsize=7,
+                    bbox=dict(boxstyle='round,pad=0.2', facecolor='lightyellow',
+                              edgecolor='gray', alpha=0.8))
+
+    ax.axvline(bin_edges[-1], color='gray', linestyle='--', linewidth=1.8, alpha=0.9)
+
+    ax.set_xlabel('r-band magnitude (mag_r)')
+    ax.set_ylabel(f'z_lam1d \u2212 z_catalog (\u0394z)')
+    ax.set_title(f'{class_name}: \u0394z vs r-band magnitude  |  {run_tag}',
+                 pad=40)
+    ax.set_xlim([xlim_min, xlim_max])
+
+    y_abs_max = max(abs(df['dz'].quantile(0.01)), abs(df['dz'].quantile(0.99)), z_limit * 3)
+    ax.set_ylim([-y_abs_max, y_abs_max])
+
+    n_total       = len(df)
+    n_match_total = matched.sum()
+    pct_mag       = (n_match_total / n_total * 100) if n_total > 0 else 0.0
+
+    # --- Bottom-right: combined summary + colour legend ---
+    import matplotlib.lines as mlines
+    import matplotlib.patches as mpatches
+
+    unmatched_total = (~matched).sum()
+    unmatch_dot = mlines.Line2D([], [], color=unmatch_color, marker='o',
+                                linestyle='None', markersize=5,
+                                label=f'Unmatched: {unmatched_total:,}')
+    match_dot   = mlines.Line2D([], [], color=match_color, marker='o',
+                                linestyle='None', markersize=5,
+                                label=f'Matched (|\u0394z| \u2264 {z_limit}): {n_match_total:,}')
+
+    summary_text = (
+        f'All objects (classification matched): {n_all:,}  |  Match: {pct_all:.1f}%\n'
+        f'Objects with mag_r (mag_err_r<0.2): {n_total:,}  |  Match: {pct_mag:.1f}%'
+    )
+    blank = mpatches.Patch(color='none', label=summary_text)
+
+    ax.legend(handles=[blank, unmatch_dot, match_dot],
+              loc='lower left', fontsize=8, framealpha=0.9,
+              handlelength=1.5)
+    ax.grid(True, alpha=0.3)
+    plt.tight_layout()
+    rasterize_figure()
+    pdf.savefig(dpi=DPI, bbox_inches='tight')
+    plt.clf()
+    plt.close()
+    print(f"  Saved {class_name} dz vs mag to {galqso_qa_pdf}")
+
+
+with PdfPages(galqso_qa_pdf) as pdf_qa:
+    plot_comparison(df_matched[df_matched['class'].str.upper() == 'GALAXY'], "GALAXY", "redshift_gal", z_limit_gal, pdf_qa)
+    plot_comparison(df_matched[df_matched['class'].str.upper() == 'QSO'],    "QSO",    "redshift_qso", z_limit_qso, pdf_qa)
+    plot_dz_vs_mag(df_matched[df_matched['class'].str.upper() == 'GALAXY'],  "GALAXY", "redshift_gal", z_limit_gal, pdf_qa)
+    plot_dz_vs_mag(df_matched[df_matched['class'].str.upper() == 'QSO'],     "QSO",    "redshift_qso", z_limit_qso, pdf_qa)
+print(f"Saved redshift QA plots to {galqso_qa_pdf}")
+print("\nPlotting spectra of unmatched GALAXY/QSO objects")
+
+
+# --- Step 10: Spectrum plots for unmatched GALAXY/QSO objects ---
+def plot_summary(df_all, df_selected, class_name, redshift_col, z_limit, pdf):
+    df_class = df_all[df_all['class'].str.upper() == class_name]
+    if df_class.empty:
+        return
+
+    diff           = df_class[redshift_col] - df_class["z"]
+    matched        = abs(diff) <= z_limit
+    df_matched_cls = df_class[matched]
+
+    n_total   = len(df_class)
+    n_match   = len(df_matched_cls)
+    pct_match = (n_match / n_total) * 100 if n_total > 0 else 0
+    n_type    = len(df_class[df_class['spectype'].str.upper() == class_name])
+    pct_type  = (n_type / n_total) * 100 if n_total > 0 else 0
+
+    df_highlight = df_class[df_class['objId'].isin(df_selected['objId'])]
+
+    plt.figure(figsize=(8, 7))
+    plt.scatter(df_class["z"], df_class[redshift_col], s=2, color="red", alpha=0.6,
+                label=f"{class_name} Total No.={n_total}")
+    plt.scatter(df_matched_cls["z"], df_matched_cls[redshift_col], s=2, color="blue", alpha=0.6,
+                label=f"Redshift Match No.={n_match} ({pct_match:.1f}%)\n|\u0394z| ≤ {z_limit}")
+    plt.scatter(df_highlight["z"], df_highlight[redshift_col], s=30, color="lime",
+                edgecolors="black", linewidths=0.5, zorder=5,
+                label=f"Selected for spectra (N={len(df_highlight)})")
+
+    zmin = 0
+    zmax = df_class["z"].max()
+    plt.plot([zmin, zmax], [zmin, zmax], "k--", lw=1)
+    plt.plot([zmin, zmax], [zmin + z_limit, zmax + z_limit], "k:", lw=1)
+    plt.plot([zmin, zmax], [zmin - z_limit, zmax - z_limit], "k:", lw=1)
+    plt.xlim(left=0)
+    plt.ylim(bottom=0)
+
+    plt.text(0.05, 0.95,
+             f'{class_name} Classification Match = {pct_type:.1f}%',
+             transform=plt.gca().transAxes, verticalalignment='top',
+             horizontalalignment='left', fontsize=9,
+             bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+
+    plt.xlabel("Catalog spec-z")
+    plt.ylabel("LAM1D spec-z")
+    plt.title(f"{class_name}: LAM1D vs Catalog Spectroscopic Redshift\n{run_tag}")
+    plt.grid(True)
+    plt.legend(loc="upper right")
+    plt.tight_layout()
+    rasterize_figure()
+    pdf.savefig(dpi=DPI, bbox_inches='tight')
+    plt.close()
+
+
+def plot_spectrum(row, butler, class_name, redshift_col, pdf):
+    cat_id        = int(row['catid'])
+    obj_group     = int(row['obj_group'])
+    objId         = int(row['objId'])
+    z_catalog     = row['z']
+    z_catalog_err = row['zerr']
+    z_lam1d       = row[redshift_col]
+    z_lam1d_err   = row[redshift_col.replace("redshift", "redshiftError")]
+    proba_col     = redshift_col.replace("redshift", "redshiftProba")
+    z_lam1d_proba = row[proba_col]
+    diff          = z_lam1d - z_catalog
+
+    print(f"Plotting cat_id={cat_id}, obj_group={obj_group}, objId={objId}")
+
+    pfscoadd  = butler.get("pfsCoadd", combination=combination, cat_id=cat_id,
+                           instrument='PFS', obj_group=obj_group)
+    pfsobject = pfscoadd[objId]
+
+    base_dir   = os.path.join(run_dir, f"{cat_id}_{obj_group}")
+    fits_paths = glob.glob(os.path.join(base_dir, "data", "pfsCoZcandidates-*.fits"))
+    if not fits_paths:
+        print(f"  No FITS file found in {base_dir}, skipping.")
+        return
+    coZCands = PfsCoZCandidates.readFits(fits_paths[0])
+    zCand    = coZCands[objId]
+    model    = np.array(zCand.get_classified_model(), dtype=np.float64)
+
+    lines = zCand.qso.lines if class_name.upper() == "QSO" else zCand.galaxy.lines
+    if lines is not None:
+        line_names = lines['lineName'].tolist()
+        line_waves = lines['lineWave'].tolist()
+        lines_df   = lines.to_pandas() if hasattr(lines, 'to_pandas') else pd.DataFrame({c: lines[c] for c in lines.colnames})
+        lines_df['SNR'] = lines_df['lineFlux'] / lines_df['lineFluxError'].replace(0, np.nan)
+        top4 = lines_df.nlargest(4, 'SNR')
+    else:
+        line_names = []
+        line_waves = []
+        top4 = pd.DataFrame()
+
+    pixels_bad  = (pfsobject.mask & pfsobject.flags.get('BAD', 'CR', 'SAT', 'NO_DATA')) != 0
+    pixels_good = ~pixels_bad
+
+    x_mask        = (pfsobject.wavelength[pixels_good] >= 400) & (pfsobject.wavelength[pixels_good] <= 1300)
+    flux_in_range = pfsobject.flux[pixels_good][x_mask].astype(np.float64)
+    p2, p98       = np.nanpercentile(flux_in_range, [2, 98])
+    span          = p98 - p2
+    ylim_lower    = p2  - 0.05 * span
+    ylim_upper    = p98 + 0.15 * span
+
+    fig = plt.figure(figsize=(15, 7))
+    gs  = fig.add_gridspec(2, 4, height_ratios=[2.5, 1],
+                           top=0.88, bottom=0.08, left=0.05, right=0.98,
+                           hspace=0.35, wspace=0.12)
+    ax_main = fig.add_subplot(gs[0, :])
+
+    ax_main.plot(pfsobject.wavelength[pixels_good],
+                 ndimage.median_filter(pfsobject.flux[pixels_good].astype(np.float64), size=MEDIAN_FILTER_SIZE),
+                 linewidth=0.5, color='black', label=f'PFSCoadd (MF={MEDIAN_FILTER_SIZE})', alpha=1.0)
+    ax_main.plot(pfsobject.wavelength,
+                 ndimage.median_filter(model, size=MEDIAN_FILTER_SIZE),
+                 linewidth=0.5, color='red', label=f'LAM1D model (\u0394z={diff:.4f})', alpha=0.7)
+
+    ax_main.set_xlim([400, 1300])
+    ax_main.set_ylim([ylim_lower, ylim_upper])
+    ax_main.ticklabel_format(axis='y', style='sci', scilimits=(0, 0))
+    ax_main.minorticks_on()
+
+    x_lo, x_hi = ax_main.get_xlim()
+    y_top       = ax_main.get_ylim()[1]
+    for lw, ln in zip(line_waves, line_names):
+        if not (x_lo <= lw <= x_hi):
             continue
-        df_match   = df_class[(df_class[redshift_col] - df_class["z"]).abs() <= z_limit]
-        n_match    = len(df_match)
-        pct_match  = (n_match / n_total) * 100
-        n_type     = len(df_class[df_class['spectype'].str.upper() == class_name])
-        pct_type   = (n_type / n_total) * 100
+        ax_main.axvline(x=lw, color='red', linestyle='--', alpha=0.3, linewidth=0.5)
+        ax_main.text(lw, y_top * 0.95, ln, rotation=90,
+                     verticalalignment='top', horizontalalignment='right',
+                     fontsize=7, color='red',
+                     bbox=dict(boxstyle='round,pad=0.1', facecolor='white', alpha=0.7, edgecolor='none'))
 
-        summary_lines.append(f"Total {class_name} objects matched with catalog (within {matching_threshold_arcsec} arcsec): {n_total}")
-        summary_lines.append(f"{class_name} objects with catalog redshift match (±{z_limit} difference): {n_match} out of {n_total} ({pct_match:.2f}%)")
-        summary_lines.append(f"{class_name} objects with catalog classification match: {n_type} of {n_total} ({pct_type:.1f}%)")
+    ax_main.legend(loc='upper left', fancybox=True, framealpha=0.5)
+    ax_main.set_xlabel('Wavelength [nm]')
+    ax_main.set_ylabel('Flux [nJy]')
+    ax_main.set_title(
+        f'{class_name} | objId={objId}, obj_group={obj_group}, cat_id={cat_id}\n'
+        f'{run_tag}\n'
+        f'z_catalog={z_catalog:.4f} \u00b1 {z_catalog_err:.4f}, '
+        f'z_lam1d={z_lam1d:.4f} \u00b1 {z_lam1d_err:.4f}, '
+        f'z_proba_{class_name.lower()}={z_lam1d_proba:.4f}  \u0394z={diff:+.4f}')
 
-    with open(f"{run_tag}_summary_stats.txt", "a") as f:
-        for line in summary_lines:
-            f.write(line + "\n")
-    print(f"Summary of {run_tag} statistics saved to {run_tag}_summary_stats.txt")
-
-    def plot_comparison(df, class_name, redshift_col, z_limit, pdf):
-        diff            = df[redshift_col] - df["z"]
-        matched         = abs(diff) <= z_limit
-        df_matched_plot = df[matched]
-
-        n_total   = len(df)
-        n_match   = len(df_matched_plot)
-        pct_match = (n_match / n_total) * 100 if n_total > 0 else 0
-        n_type    = len(df[df['spectype'].str.upper() == class_name])
-        pct_type  = (n_type / n_total) * 100 if n_total > 0 else 0
-
-        # Restrict to classification-matched objects for redshift plot and stats
-        df_cls    = df[df['spectype'].str.upper() == class_name]
-        diff_cls  = df_cls[redshift_col] - df_cls["z"]
-        matched_cls = abs(diff_cls) <= z_limit
-        n_cls     = len(df_cls)
-        n_match_cls = matched_cls.sum()
-        pct_match_cls = (n_match_cls / n_cls) * 100 if n_cls > 0 else 0
-
-        plt.scatter(df_cls["z"], df_cls[redshift_col], s=2, color="red", alpha=0.6,
-                    label=f"{class_name} Total No.={n_cls}")
-        plt.scatter(df_cls.loc[matched_cls.index[matched_cls], "z"],
-                    df_cls.loc[matched_cls.index[matched_cls], redshift_col],
-                    s=2, color="blue", alpha=0.6,
-                    label=(f"{class_name} Redshift Match\nNo.={n_match_cls} ({pct_match_cls:.1f}%)\n|\u0394z| \u2264 {z_limit}"))
-
-        zmin = 0
-        zmax = df_cls["z"].max()
-        plt.plot([zmin, zmax], [zmin, zmax], "k--", lw=1)
-        plt.plot([zmin, zmax], [zmin + z_limit, zmax + z_limit], "k:", lw=1)
-        plt.plot([zmin, zmax], [zmin - z_limit, zmax - z_limit], "k:", lw=1)
-        plt.xlim(left=0)
-        plt.ylim(bottom=0)
-
-        plt.text(0.05, 0.95,
-                 f'{class_name} Classification Match = {pct_type:.1f}%',
-                 transform=plt.gca().transAxes, verticalalignment='top',
-                 horizontalalignment='left', fontsize=9,
-                 bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
-
-        plt.xlabel("Catalog spec-z")
-        plt.ylabel("LAM1D spec-z")
-        plt.title(f"{class_name}: LAM1D vs Catalog Spectroscopic Redshift\n{run_tag}")
-        plt.grid(True)
-        plt.legend(loc="upper right")
-        plt.tight_layout()
-        rasterize_figure()
-        pdf.savefig(dpi=DPI, bbox_inches='tight')
-        plt.clf()
-
-    qa_pdf_filename = f"{run_tag}_QA_plots.pdf"
-
-    def plot_dz_vs_mag(df, class_name, redshift_col, z_limit, pdf):
-        """Plot LAM1D-catalog Δz vs r-band magnitude with per-bin success rate at top."""
-        df = df.copy()
-
-        # Restrict to classification-matched objects (same as plot_comparison)
-        df = df[df['spectype'].str.upper() == class_name]
-
-        df['dz']        = pd.to_numeric(df[redshift_col], errors='coerce') - pd.to_numeric(df['z'], errors='coerce')
-        df['mag_r']     = pd.to_numeric(df['mag_r'],     errors='coerce')
-        df['mag_err_r'] = pd.to_numeric(df['mag_err_r'], errors='coerce')
-
-        # Overall stats — all class-matched objects with a valid Δz (before any mag cut)
-        df_dz_valid  = df.dropna(subset=['dz'])
-        n_all        = len(df_dz_valid)
-        n_match_all  = (df_dz_valid['dz'].abs() <= z_limit).sum()
-        pct_all      = (n_match_all / n_all * 100) if n_all > 0 else 0.0
-
-        df = df.dropna(subset=['dz', 'mag_r', 'mag_err_r'])
-        df = df[df['mag_err_r'] < 0.2]
-
-        if df.empty:
-            print(f"  No data with mag_r for {class_name}, skipping mag plot.")
-            return
-
-        matched = df['dz'].abs() <= z_limit
-
-        mag_min = np.floor(df['mag_r'].quantile(0.01))
-        mag_max = np.ceil(df['mag_r'].quantile(0.99))
-
-        # x-axis limits: actual data min/max, clamped to [10, 30]
-        xlim_min = max(np.floor(df['mag_r'].min()), 10)
-        xlim_max = min(np.ceil(df['mag_r'].max()),  30)
-
-        # Bins: lump <15 and >25 into single edge bins, per-mag in between
-        LUMP_LO, LUMP_HI = 15.0, 25.0
-        mid_bins = np.arange(LUMP_LO, LUMP_HI + 1, 1.0)   # [15,16,...,25]
-        # Full bin edges: xlim_min | 15 | 16 | ... | 25 | xlim_max
-        bin_edges = np.concatenate([[xlim_min], mid_bins, [xlim_max]])
-        bin_edges = np.unique(bin_edges)   # remove duplicates if xlim already at boundary
-
-        fig, ax = plt.subplots(figsize=(14, 7))
-
-        unmatch_color = 'red'
-        match_color   = 'steelblue'
-
-        ax.scatter(df.loc[~matched, 'mag_r'], df.loc[~matched, 'dz'],
-                   s=6, alpha=0.6, color=unmatch_color)
-        ax.scatter(df.loc[matched,  'mag_r'], df.loc[matched,  'dz'],
-                   s=6, color=match_color, alpha=0.5)
-
-        ax.axhline(0,        color='black', linestyle='--', linewidth=0.8)
-        ax.axhline(+z_limit, color='gray',  linestyle=':',  linewidth=1.0)
-        ax.axhline(-z_limit, color='gray',  linestyle=':',  linewidth=1.0)
-
-        for i in range(len(bin_edges) - 1):
-            lo, hi  = bin_edges[i], bin_edges[i+1]
-            mid     = (lo + hi) / 2.0
-            in_bin  = (df['mag_r'] >= lo) & (df['mag_r'] < hi)
-            n_bin   = in_bin.sum()
-            n_match = (in_bin & matched).sum()
-            rate    = (n_match / n_bin * 100) if n_bin > 0 else np.nan
-
-            ax.axvline(lo, color='gray', linestyle='--', linewidth=1.8, alpha=0.9)
-
-            if n_bin > 0:
-                label = f"Match={rate:.0f}%\n(N={n_bin})"
-                ax.text(mid, 1.02, label, transform=ax.get_xaxis_transform(),
-                        ha='center', va='bottom', fontsize=7,
-                        bbox=dict(boxstyle='round,pad=0.2', facecolor='lightyellow',
-                                  edgecolor='gray', alpha=0.8))
-
-        ax.axvline(bin_edges[-1], color='gray', linestyle='--', linewidth=1.8, alpha=0.9)
-
-        ax.set_xlabel('r-band magnitude (mag_r)')
-        ax.set_ylabel(f'z_lam1d \u2212 z_catalog (\u0394z)')
-        ax.set_title(f'{class_name}: \u0394z vs r-band magnitude  |  {run_tag}',
-                     pad=40)
-        ax.set_xlim([xlim_min, xlim_max])
-
-        y_abs_max = max(abs(df['dz'].quantile(0.01)), abs(df['dz'].quantile(0.99)), z_limit * 3)
-        ax.set_ylim([-y_abs_max, y_abs_max])
-
-        n_total       = len(df)
-        n_match_total = matched.sum()
-        pct_mag       = (n_match_total / n_total * 100) if n_total > 0 else 0.0
-
-        # --- Bottom-right: combined summary + colour legend ---
-        import matplotlib.lines as mlines
-        import matplotlib.patches as mpatches
-
-        unmatched_total = (~matched).sum()
-        unmatch_dot = mlines.Line2D([], [], color=unmatch_color, marker='o',
-                                    linestyle='None', markersize=5,
-                                    label=f'Unmatched: {unmatched_total:,}')
-        match_dot   = mlines.Line2D([], [], color=match_color, marker='o',
-                                    linestyle='None', markersize=5,
-                                    label=f'Matched (|\u0394z| \u2264 {z_limit}): {n_match_total:,}')
-
-        summary_text = (
-            f'All objects (classification matched): {n_all:,}  |  Match: {pct_all:.1f}%\n'
-            f'Objects with mag_r (mag_err_r<0.2): {n_total:,}  |  Match: {pct_mag:.1f}%'
-        )
-        blank = mpatches.Patch(color='none', label=summary_text)
-
-        ax.legend(handles=[blank, unmatch_dot, match_dot],
-                  loc='lower left', fontsize=8, framealpha=0.9,
-                  handlelength=1.5)
-        ax.grid(True, alpha=0.3)
-        plt.tight_layout()
-        rasterize_figure()
-        pdf.savefig(dpi=DPI, bbox_inches='tight')
-        plt.clf()
-        plt.close()
-        print(f"  Saved {class_name} dz vs mag to QA PDF")
-
-    with PdfPages(qa_pdf_filename) as pdf_qa:
-        plot_comparison(df_matched[df_matched['class'].str.upper() == 'GALAXY'], "GALAXY", "redshift_gal", z_limit_gal, pdf_qa)
-        plot_comparison(df_matched[df_matched['class'].str.upper() == 'QSO'],    "QSO",    "redshift_qso", z_limit_qso, pdf_qa)
-        plot_dz_vs_mag(df_matched[df_matched['class'].str.upper() == 'GALAXY'],  "GALAXY", "redshift_gal", z_limit_gal, pdf_qa)
-        plot_dz_vs_mag(df_matched[df_matched['class'].str.upper() == 'QSO'],     "QSO",    "redshift_qso", z_limit_qso, pdf_qa)
-    print(f"Saved QA plots to {qa_pdf_filename}")
-
-
-# --- Step 9: Spectrum plots for unmatched objects ---
-if have_data:
-
-    def plot_summary(df_all, df_selected, class_name, redshift_col, z_limit, pdf):
-        df_class = df_all[df_all['class'].str.upper() == class_name]
-        if df_class.empty:
-            return
-
-        diff           = df_class[redshift_col] - df_class["z"]
-        matched        = abs(diff) <= z_limit
-        df_matched_cls = df_class[matched]
-
-        n_total   = len(df_class)
-        n_match   = len(df_matched_cls)
-        pct_match = (n_match / n_total) * 100 if n_total > 0 else 0
-        n_type    = len(df_class[df_class['spectype'].str.upper() == class_name])
-        pct_type  = (n_type / n_total) * 100 if n_total > 0 else 0
-
-        df_highlight = df_class[df_class['objId'].isin(df_selected['objId'])]
-
-        plt.figure(figsize=(8, 7))
-        plt.scatter(df_class["z"], df_class[redshift_col], s=2, color="red", alpha=0.6,
-                    label=f"{class_name} Total No.={n_total}")
-        plt.scatter(df_matched_cls["z"], df_matched_cls[redshift_col], s=2, color="blue", alpha=0.6,
-                    label=f"Redshift Match No.={n_match} ({pct_match:.1f}%)\n|\u0394z| ≤ {z_limit}")
-        plt.scatter(df_highlight["z"], df_highlight[redshift_col], s=30, color="lime",
-                    edgecolors="black", linewidths=0.5, zorder=5,
-                    label=f"Selected for spectra (N={len(df_highlight)})")
-
-        zmin = 0
-        zmax = df_class["z"].max()
-        plt.plot([zmin, zmax], [zmin, zmax], "k--", lw=1)
-        plt.plot([zmin, zmax], [zmin + z_limit, zmax + z_limit], "k:", lw=1)
-        plt.plot([zmin, zmax], [zmin - z_limit, zmax - z_limit], "k:", lw=1)
-        plt.xlim(left=0)
-        plt.ylim(bottom=0)
-
-        plt.text(0.05, 0.95,
-                 f'{class_name} Classification Match = {pct_type:.1f}%',
-                 transform=plt.gca().transAxes, verticalalignment='top',
-                 horizontalalignment='left', fontsize=9,
-                 bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
-
-        plt.xlabel("Catalog spec-z")
-        plt.ylabel("LAM1D spec-z")
-        plt.title(f"{class_name}: LAM1D vs Catalog Spectroscopic Redshift\n{run_tag}")
-        plt.grid(True)
-        plt.legend(loc="upper right")
-        plt.tight_layout()
-        rasterize_figure()
-        pdf.savefig(dpi=DPI, bbox_inches='tight')
-        plt.close()
-
-    def plot_spectrum(row, butler, class_name, redshift_col, pdf):
-        cat_id        = int(row['catid'])
-        obj_group     = int(row['obj_group'])
-        objId         = int(row['objId'])
-        z_catalog     = row['z']
-        z_catalog_err = row['zerr']
-        z_lam1d       = row[redshift_col]
-        z_lam1d_err   = row[redshift_col.replace("redshift", "redshiftError")]
-        proba_col     = redshift_col.replace("redshift", "redshiftProba")
-        z_lam1d_proba = row[proba_col]
-        diff          = z_lam1d - z_catalog
-
-        print(f"Plotting cat_id={cat_id}, obj_group={obj_group}, objId={objId}")
-
-        pfscoadd  = butler.get("pfsCoadd", combination=combination, cat_id=cat_id,
-                               instrument='PFS', obj_group=obj_group)
-        pfsobject = pfscoadd[objId]
-
-        base_dir   = os.path.join(run_dir, f"{cat_id}_{obj_group}")
-        fits_paths = glob.glob(os.path.join(base_dir, "**", "*.fits"), recursive=True)
-        if not fits_paths:
-            print(f"  No FITS file found in {base_dir}, skipping.")
-            return
-        coZCands = PfsCoZCandidates.readFits(fits_paths[0])
-        zCand    = coZCands[objId]
-        model    = np.array(zCand.get_classified_model(), dtype=np.float64)
-
-        lines = zCand.qso.lines if class_name.upper() == "QSO" else zCand.galaxy.lines
-        if lines is not None:
-            line_names = lines['lineName'].tolist()
-            line_waves = lines['lineWave'].tolist()
-            lines_df   = lines.to_pandas() if hasattr(lines, 'to_pandas') else pd.DataFrame({c: lines[c] for c in lines.colnames})
-            lines_df['SNR'] = lines_df['lineFlux'] / lines_df['lineFluxError'].replace(0, np.nan)
-            top4 = lines_df.nlargest(4, 'SNR')
+    for zi in range(4):
+        ax = fig.add_subplot(gs[1, zi])
+        if zi < len(top4):
+            r      = top4.iloc[zi]
+            lw_ctr = r['lineWave']
+            hw     = np.clip(round(r['lineSigma'] * 6), 3, 40)
+            w_lo   = lw_ctr - hw
+            w_hi   = lw_ctr + hw
+            zmask  = pixels_good & (pfsobject.wavelength >= w_lo) & (pfsobject.wavelength <= w_hi)
+            zarm   = (pfsobject.wavelength >= w_lo) & (pfsobject.wavelength <= w_hi)
+            if zmask.sum() > 0:
+                ax.plot(pfsobject.wavelength[zmask],
+                        ndimage.median_filter(pfsobject.flux[zmask].astype(np.float64), size=MEDIAN_FILTER_SIZE),
+                        linewidth=0.8, color='black')
+                ax.plot(pfsobject.wavelength[zarm],
+                        ndimage.median_filter(model[zarm], size=MEDIAN_FILTER_SIZE),
+                        linewidth=0.8, color='red', alpha=0.7)
+                zp2, _  = np.nanpercentile(pfsobject.flux[zmask].astype(np.float64), [2, 98])
+                z_top   = max(np.nanpercentile(pfsobject.flux[zmask].astype(np.float64), 99.5),
+                              np.nanmax(model[zarm]))
+                zspan   = z_top - zp2
+                ax.set_ylim([zp2 - 0.1 * zspan, z_top + 0.2 * zspan])
+            ax.axvline(x=lw_ctr, color='red', linestyle='--', alpha=0.5, linewidth=0.8)
+            ax.set_xlim([w_lo, w_hi])
+            ax.set_title(f"{r['lineName']}  SNR={r['SNR']:.1f}\nEW={r['lineEW']:.1f}\u00b1{r['lineEWError']:.1f}", fontsize=7)
+            ax.set_xlabel('Wavelength [nm]', fontsize=7)
+            ax.tick_params(labelsize=7)
+            ax.ticklabel_format(axis='y', style='sci', scilimits=(0, 0))
+            ax.minorticks_on()
+            if zi == 0:
+                ax.set_ylabel('Flux [nJy]', fontsize=7)
         else:
-            line_names = []
-            line_waves = []
-            top4 = pd.DataFrame()
+            ax.set_visible(False)
 
-        ARM_RANGES = {'b': (380, 650), 'r': (630, 970), 'n': (940, 1260), 'm': (710, 885)}
-        arm_str  = lam1d_output_dir.split('_')[0]
-        arm_list = list(arm_str)
+    rasterize_figure()
+    pdf.savefig(dpi=DPI, bbox_inches='tight')
+    plt.close()
 
-        pixels_bad  = (pfsobject.mask & pfsobject.flags.get('BAD', 'CR', 'SAT', 'NO_DATA')) != 0
-        pixels_good = ~pixels_bad
 
-        x_mask        = (pfsobject.wavelength[pixels_good] >= 400) & (pfsobject.wavelength[pixels_good] <= 1300)
-        flux_in_range = pfsobject.flux[pixels_good][x_mask].astype(np.float64)
-        p2, p98       = np.nanpercentile(flux_in_range, [2, 98])
-        span          = p98 - p2
-        ylim_lower    = p2  - 0.05 * span
-        ylim_upper    = p98 + 0.15 * span
+with PdfPages(galqso_spectra_pdf) as pdf:
+    for class_name, redshift_col, z_limit in class_config:
+        df_class_all = df_matched[df_matched['class'].str.upper() == class_name]
+        df_unmatched = df_class_all[(df_class_all[redshift_col] - df_class_all['z']).abs() > z_limit].copy()
 
-        fig = plt.figure(figsize=(15, 7))
-        gs  = fig.add_gridspec(2, 4, height_ratios=[2.5, 1],
-                               top=0.88, bottom=0.08, left=0.05, right=0.98,
-                               hspace=0.35, wspace=0.12)
-        ax_main = fig.add_subplot(gs[0, :])
+        print(f"\nFound {len(df_unmatched)} unmatched {class_name} objects")
 
-        ax_main.plot(pfsobject.wavelength[pixels_good],
-                     ndimage.median_filter(pfsobject.flux[pixels_good].astype(np.float64), size=MEDIAN_FILTER_SIZE),
-                     linewidth=0.5, color='black', label=f'PFSCoadd (MF={MEDIAN_FILTER_SIZE})', alpha=1.0)
-        ax_main.plot(pfsobject.wavelength,
-                     ndimage.median_filter(model, size=MEDIAN_FILTER_SIZE),
-                     linewidth=0.5, color='red', label=f'LAM1D model (\u0394z={diff:.4f})', alpha=0.7)
+        if df_unmatched.empty:
+            print(f"  No unmatched {class_name} objects, skipping.")
+            continue
 
-        ax_main.set_xlim([400, 1300])
-        ax_main.set_ylim([ylim_lower, ylim_upper])
-        ax_main.ticklabel_format(axis='y', style='sci', scilimits=(0, 0))
-        ax_main.minorticks_on()
+        if len(df_unmatched) <= N_UNMATCHED_SPECTRA:
+            df_selected = df_unmatched
+        else:
+            coords = df_unmatched[['z', redshift_col]].to_numpy()
+            kmeans = KMeans(n_clusters=N_UNMATCHED_SPECTRA, random_state=42, n_init=10).fit(coords)
+            selected_indices = []
+            for centroid in kmeans.cluster_centers_:
+                distances = np.linalg.norm(coords - centroid, axis=1)
+                selected_indices.append(df_unmatched.index[np.argmin(distances)])
+            df_selected = df_unmatched.loc[selected_indices]
 
-        x_lo, x_hi = ax_main.get_xlim()
-        y_top       = ax_main.get_ylim()[1]
-        for lw, ln in zip(line_waves, line_names):
-            if not (x_lo <= lw <= x_hi):
-                continue
-            ax_main.axvline(x=lw, color='red', linestyle='--', alpha=0.3, linewidth=0.5)
-            ax_main.text(lw, y_top * 0.95, ln, rotation=90,
-                         verticalalignment='top', horizontalalignment='right',
-                         fontsize=7, color='red',
-                         bbox=dict(boxstyle='round,pad=0.1', facecolor='white', alpha=0.7, edgecolor='none'))
+        plot_summary(df_matched, df_selected, class_name, redshift_col, z_limit, pdf)
 
-        ax_main.legend(loc='upper left', fancybox=True, framealpha=0.5)
-        ax_main.set_xlabel('Wavelength [nm]')
-        ax_main.set_ylabel('Flux [nJy]')
-        ax_main.set_title(
-            f'{class_name} | objId={objId}, obj_group={obj_group}, cat_id={cat_id}\n'
-            f'{run_tag}\n'
-            f'z_catalog={z_catalog:.4f} \u00b1 {z_catalog_err:.4f}, '
-            f'z_lam1d={z_lam1d:.4f} \u00b1 {z_lam1d_err:.4f}, '
-            f'z_proba_{class_name.lower()}={z_lam1d_proba:.4f}  \u0394z={diff:+.4f}')
+        for _, row in df_selected.iterrows():
+            plot_spectrum(row, butler, class_name, redshift_col, pdf)
 
-        for zi in range(4):
-            ax = fig.add_subplot(gs[1, zi])
-            if zi < len(top4):
-                r      = top4.iloc[zi]
-                lw_ctr = r['lineWave']
-                hw     = np.clip(round(r['lineSigma'] * 6), 3, 40)
-                w_lo   = lw_ctr - hw
-                w_hi   = lw_ctr + hw
-                zmask  = pixels_good & (pfsobject.wavelength >= w_lo) & (pfsobject.wavelength <= w_hi)
-                zarm   = (pfsobject.wavelength >= w_lo) & (pfsobject.wavelength <= w_hi)
-                if zmask.sum() > 0:
-                    ax.plot(pfsobject.wavelength[zmask],
-                            ndimage.median_filter(pfsobject.flux[zmask].astype(np.float64), size=MEDIAN_FILTER_SIZE),
-                            linewidth=0.8, color='black')
-                    ax.plot(pfsobject.wavelength[zarm],
-                            ndimage.median_filter(model[zarm], size=MEDIAN_FILTER_SIZE),
-                            linewidth=0.8, color='red', alpha=0.7)
-                    zp2, _  = np.nanpercentile(pfsobject.flux[zmask].astype(np.float64), [2, 98])
-                    z_top   = max(np.nanpercentile(pfsobject.flux[zmask].astype(np.float64), 99.5),
-                                  np.nanmax(model[zarm]))
-                    zspan   = z_top - zp2
-                    ax.set_ylim([zp2 - 0.1 * zspan, z_top + 0.2 * zspan])
-                ax.axvline(x=lw_ctr, color='red', linestyle='--', alpha=0.5, linewidth=0.8)
-                ax.set_xlim([w_lo, w_hi])
-                ax.set_title(f"{r['lineName']}  SNR={r['SNR']:.1f}\nEW={r['lineEW']:.1f}\u00b1{r['lineEWError']:.1f}", fontsize=7)
-                ax.set_xlabel('Wavelength [nm]', fontsize=7)
-                ax.tick_params(labelsize=7)
-                ax.ticklabel_format(axis='y', style='sci', scilimits=(0, 0))
-                ax.minorticks_on()
-                if zi == 0:
-                    ax.set_ylabel('Flux [nJy]', fontsize=7)
-            else:
-                ax.set_visible(False)
+print(f"Saved spectrum plots to {galqso_spectra_pdf}")
+plt.close("all")
 
-        rasterize_figure()
-        pdf.savefig(dpi=DPI, bbox_inches='tight')
-        plt.close()
 
-    butler = Butler(repo, collections=collections)
+# --- Step 11: RV catalog matching (STAR) ---
+# Stream the RV catalog, keeping only rows near a LAM1D object
+print(f"\nStreaming RV catalog from {rv_catalog_path}")
+pad = matching_threshold_arcsec / 3600.0
+dec_lo, dec_hi = df_lam1d["dec"].min() - pad, df_lam1d["dec"].max() + pad
+candidates = []
+reader = pd.read_csv(rv_catalog_path, usecols=RV_CAT_COLS, chunksize=2_000_000, low_memory=False,
+                     dtype={"source": str, "id": str, "gaia_source_id": str, "mag_system": str})
+for i, chunk in enumerate(reader):
+    chunk = chunk[(chunk["dec"] >= dec_lo) & (chunk["dec"] <= dec_hi)]
+    if len(chunk):
+        coords = SkyCoord(ra=chunk["ra"].values * u.deg, dec=chunk["dec"].values * u.deg)
+        _, sep2d, _ = coords.match_to_catalog_sky(coords_lam1d)
+        candidates.append(chunk[sep2d < matching_threshold_arcsec * u.arcsec])
+    if (i + 1) % 5 == 0:
+        print(f"  read {(i + 1) * 2_000_000:,} RV catalog rows, {sum(map(len, candidates))} candidates")
+df_rvcat = pd.concat(candidates, ignore_index=True)
+print(f"{len(df_rvcat)} RV catalog stars within {matching_threshold_arcsec} arcsec of a LAM1D object")
+if df_rvcat.empty:
+    raise SystemExit("No RV catalog stars near the LAM1D objects.")
 
-    with PdfPages(pdf_filename) as pdf:
-        for class_name, redshift_col, z_limit in class_config:
-            df_class_all = df_matched[df_matched['class'].str.upper() == class_name]
-            df_unmatched = df_class_all[(df_class_all[redshift_col] - df_class_all['z']).abs() > z_limit].copy()
+coords_rvcat = SkyCoord(ra=df_rvcat["ra"].values * u.deg, dec=df_rvcat["dec"].values * u.deg)
+idx, sep2d, _ = coords_lam1d.match_to_catalog_sky(coords_rvcat)
+mask = sep2d < matching_threshold_arcsec * u.arcsec
+df_star_matched = pd.concat([df_lam1d[mask].reset_index(drop=True),
+                             df_rvcat.iloc[idx[mask]].reset_index(drop=True).add_prefix("cat_")], axis=1)
+df_star_matched["sep_arcsec"] = sep2d.arcsec[mask]
+df_star_matched["dv"] = df_star_matched["velocity_star"] - df_star_matched["cat_rv"]
+df_star_matched["dv_err"] = np.hypot(df_star_matched["velocityError_star"], df_star_matched["cat_rv_err"])
+df_star_matched["pull"] = df_star_matched["dv"] / df_star_matched["dv_err"]
+df_star_matched.to_csv(star_matched_csv, index=False)
+print(f"Matched {len(df_star_matched)} LAM1D objects with the RV catalog, saved to {star_matched_csv}")
 
-            print(f"\nFound {len(df_unmatched)} unmatched {class_name} objects")
+df_star_qa = df_star_matched[df_star_matched["cat_rv_err"] <= cat_rv_err_max].reset_index(drop=True)
+stars = df_star_qa[df_star_qa["class"].str.upper() == "STAR"]
+print(f"{len(df_star_qa)} with catalog RV error <= {cat_rv_err_max:g} km/s")
+for class_name in ["STAR", "GALAXY", "QSO"]:
+    n = (df_star_qa["class"].str.upper() == class_name).sum()
+    print(f"  classified {class_name}: {n} ({100.0 * n / max(len(df_star_qa), 1):.1f}%)")
 
-            if df_unmatched.empty:
-                print(f"  No unmatched {class_name} objects, skipping.")
-                continue
 
-            if len(df_unmatched) <= N_UNMATCHED_SPECTRA:
-                df_selected = df_unmatched
-            else:
-                coords = df_unmatched[['z', redshift_col]].to_numpy()
-                kmeans = KMeans(n_clusters=N_UNMATCHED_SPECTRA, random_state=42, n_init=10).fit(coords)
-                selected_indices = []
-                for centroid in kmeans.cluster_centers_:
-                    distances = np.linalg.norm(coords - centroid, axis=1)
-                    selected_indices.append(df_unmatched.index[np.argmin(distances)])
-                df_selected = df_unmatched.loc[selected_indices]
+# --- Step 12: Stellar velocity QA plots ---
+def nmad(x):
+    x = np.asarray(x, dtype=float)
+    x = x[np.isfinite(x)]
+    return 1.4826 * np.median(np.abs(x - np.median(x))) if len(x) else np.nan
 
-            plot_summary(df_matched, df_selected, class_name, redshift_col, z_limit, pdf)
 
-            for _, row in df_selected.iterrows():
-                plot_spectrum(row, butler, class_name, redshift_col, pdf)
+def star_velocity_stats(df):
+    n = len(df)
+    n_match = int((df["dv"].abs() <= v_limit).sum())
+    return dict(n=n, n_match=n_match, pct_match=100.0 * n_match / n if n else 0.0,
+                median=df["dv"].median(), nmad=nmad(df["dv"]))
 
-    print(f"Saved spectrum plots to {pdf_filename}")
+
+def star_new_page(title):
+    fig, ax = plt.subplots(figsize=(7, 7))
+    ax.set_title(f"{title}\ncatalog RV error <= {cat_rv_err_max:g} km/s", fontsize=10)
+    return fig, ax
+
+
+def star_finish_page(fig, ax):
+    ax.grid(True)
+    if ax.get_legend_handles_labels()[0]:
+        ax.legend(loc="upper right")
+    fig.tight_layout()
+    return fig
+
+
+def star_text_box(ax, text):
+    ax.text(0.05, 0.95, text, transform=ax.transAxes, verticalalignment="top", horizontalalignment="left",
+            fontsize=9, bbox=dict(boxstyle="round", facecolor="white", alpha=0.8))
+
+
+def star_axis_limits(*series):
+    v = pd.concat(series).replace([np.inf, -np.inf], np.nan).dropna()
+    lo, hi = np.percentile(v, PLOT_PERCENTILES)
+    pad = 0.03 * (hi - lo)
+    return lo - pad, hi + pad
+
+
+def star_plot_comparison(df, pct_class):
+    s = star_velocity_stats(df)
+    ok = df["dv"].abs() <= v_limit
+    fig, ax = star_new_page(f"{run_tag} | STAR: LAM1D vs Catalog Radial Velocity")
+    ax.scatter(df["cat_rv"], df["velocity_star"], s=2, color="red", alpha=0.6,
+               label=f"Total N={s['n']}")
+    ax.scatter(df.loc[ok, "cat_rv"], df.loc[ok, "velocity_star"], s=2, color="blue", alpha=0.6,
+               label=f"Velocity Match (|dv| <= {v_limit:g} km/s)\nN={s['n_match']} ({s['pct_match']:.1f}%)")
+    lims = star_axis_limits(df["cat_rv"], df["velocity_star"])
+    vmin, vmax = lims
+    ax.plot([vmin, vmax], [vmin, vmax], "k--", lw=1)
+    ax.plot([vmin, vmax], [vmin + v_limit, vmax + v_limit], "k:", lw=1)
+    ax.plot([vmin, vmax], [vmin - v_limit, vmax - v_limit], "k:", lw=1)
+    ax.set_xlim(lims)
+    ax.set_ylim(lims)
+    star_text_box(ax, f"STAR Classification Match = {pct_class:.1f}%\n"
+                      f"median dv = {s['median']:.1f} km/s, NMAD = {s['nmad']:.1f} km/s")
+    ax.set_xlabel("Catalog RV [km/s]")
+    ax.set_ylabel("LAM1D velocity [km/s]")
+    return star_finish_page(fig, ax)
+
+
+def star_plot_dv_vs_mag(df):
+    s = star_velocity_stats(df)
+    ok = df["dv"].abs() <= v_limit
+    fig, ax = star_new_page(f"{run_tag} | STAR: LAM1D - Catalog Velocity vs r")
+    ax.scatter(df["cat_mag_r"], df["dv"], s=2, color="red", alpha=0.6, label=f"Total N={s['n']}")
+    ax.scatter(df.loc[ok, "cat_mag_r"], df.loc[ok, "dv"], s=2, color="blue", alpha=0.6,
+               label=f"Velocity Match (|dv| <= {v_limit:g} km/s)\nN={s['n_match']} ({s['pct_match']:.1f}%)")
+    ax.axhline(0, color="k", ls="--", lw=1)
+    for sign in (-1, 1):
+        ax.axhline(sign * v_limit, color="k", ls=":", lw=1)
+    xlim, ylim = star_axis_limits(df["cat_mag_r"]), star_axis_limits(df["dv"])
+    ax.set_xlim(xlim)
+    ax.set_ylim(ylim)
+    star_text_box(ax, f"median dv = {s['median']:.1f} km/s, NMAD = {s['nmad']:.1f} km/s")
+    ax.set_xlabel("Catalog r magnitude")
+    ax.set_ylabel("LAM1D - catalog velocity [km/s]")
+    return star_finish_page(fig, ax)
+
+
+s = star_velocity_stats(stars)
+print(f"STAR: N={s['n']}, |dv|<={v_limit:g} km/s: {s['n_match']} ({s['pct_match']:.1f}%), "
+      f"median dv={s['median']:.2f} km/s, NMAD={s['nmad']:.2f} km/s")
+
+if stars.empty:
+    print("No stars matched, skipping stellar velocity QA plots.")
+else:
+    pct_class = 100.0 * len(stars) / len(df_star_qa)
+    with PdfPages(star_qa_pdf) as pdf_star:
+        for fig in (star_plot_comparison(stars, pct_class), star_plot_dv_vs_mag(stars)):
+            rasterize_figure(fig)
+            pdf_star.savefig(fig, dpi=DPI, bbox_inches="tight")
+            plt.close(fig)
+    print(f"Saved stellar velocity QA plots to {star_qa_pdf}")

@@ -1,11 +1,11 @@
 # Generated QA outputs from 1dQA.py
 *_all_lam1d.csv
-*_all_lam1d_catalog_matched.csv
-*_summary_stats.txt
-*_QA_plots.pdf
-*_galaxy_lam1d_vs_catalog_specz_comparison.png
-*_qso_lam1d_vs_catalog_specz_comparison.png
-*_unmatched_spectra.pdf
+*_galqso_catalog_matched.csv
+*_galqso_redshift_qa.pdf
+*_galqso_unmatched_spectra.pdf
+*_star_catalog_matched.csv
+*_star_velocity_qa.pdf
+*.log
 
 # macOS
 .DS_Store
