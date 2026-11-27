@@ -64,11 +64,11 @@ that is left out uses the value set in the script:
 
 | Option | Description |
 | --- | --- |
-| `--lam1d_run_dir` | LAM1D output directory, `{lam1d_root}/{run_name}/{rerun}/{output_dir}`, containing the `{catid}_{obj_group}` folders |
-| `--drp2d_dir` | Butler repository for the corresponding 2D DRP data |
-| `--collections` | Butler collection holding the coadds (e.g. `PFS/science/run29/coadd.20261102`) |
-| `--combination` | `pfsCoadd` combination (e.g. `brn_run29`, `bmn_run29`) |
-| `--qa_output_dir` | Directory where all QA outputs are saved (created if missing) |
+| `--lam1d_run_dir` | LAM1D output directory, `{lam1d_root}/{run_name}/{rerun}/{output_dir}`, containing the `{catid}_{obj_group}` folders (default: `/lfs_pfs/Subaru/PFS/1d/lam1d/run29/20261102/brn_400_960_stellar_output`) |
+| `--drp2d_dir` | Butler repository for the corresponding 2D DRP data (default: `/lfs_pfs/Subaru/PFS/data/datastore_20260226`) |
+| `--collections` | Butler collection holding the coadds (default: `PFS/science/run29/coadd.20261102`) |
+| `--combination` | `pfsCoadd` combination, e.g. `brn_run29` or `bmn_run29` (default: `brn_run29`) |
+| `--qa_output_dir` | Directory where all QA outputs are saved, created if missing (default: `.`, the current directory) |
 
 The 1D side (`--lam1d_run_dir`) and the 2D side (`--drp2d_dir`, `--collections`, `--combination`) are set
 independently, so a LAM1D rerun can be paired with any coadd collection. The combination is the third part
