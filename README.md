@@ -75,6 +75,9 @@ independently, so a LAM1D rerun can be paired with any coadd collection. The com
 of the coadd file names in the datastore, e.g. `brn_run29` in
 `pfsCoadd_PFS_brn_run29_1006_1_PFS_science_run29_coadd_20261102_brn_....fits`.
 
+The examples below set every option to its default value (run29, LAM1D rerun 20261102, stellar output),
+so they are equivalent to running `python 1dQA.py` with no options. Replace the values for other runs.
+
 Example:
 
 ```bash
@@ -83,7 +86,7 @@ python 1dQA.py \
     --drp2d_dir /lfs_pfs/Subaru/PFS/data/datastore_20260226 \
     --collections PFS/science/run29/coadd.20261102 \
     --combination brn_run29 \
-    --qa_output_dir /path/to/qa_output
+    --qa_output_dir .
 ```
 
 To run in the background on a server and keep a log:
@@ -91,8 +94,10 @@ To run in the background on a server and keep a log:
 ```bash
 nohup python 1dQA.py \
     --lam1d_run_dir /lfs_pfs/Subaru/PFS/1d/lam1d/run29/20261102/brn_400_960_stellar_output \
+    --drp2d_dir /lfs_pfs/Subaru/PFS/data/datastore_20260226 \
     --collections PFS/science/run29/coadd.20261102 \
-    --combination brn_run29 > 1dQA.log 2>&1 &
+    --combination brn_run29 \
+    --qa_output_dir . > 1dQA.log 2>&1 &
 ```
 
 Progress is written to the log as it happens, starting with the directories, collection and combination
