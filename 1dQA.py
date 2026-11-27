@@ -21,25 +21,22 @@ sys.stdout.reconfigure(line_buffering=True)  # progress reaches the log immediat
 
 # --- Step 1: User-defined parameters ---
 parser = argparse.ArgumentParser(description="Redshift (GALAXY/QSO) and stellar velocity (STAR) QA for LAM1D outputs.")
-parser.add_argument("--lam1d_dir", default="/lfs_pfs/Subaru/PFS/1d/lam1d",
-                    help="root directory for LAM1D outputs (default: %(default)s)")
-parser.add_argument("--run_name", default="run29",
-                    help="run name, e.g. S25, run29 (default: %(default)s)")
-parser.add_argument("--rerun", default="20260909",
-                    help="rerun date tag (default: %(default)s)")
-parser.add_argument("--lam1d_output_dir", default="brn_400_960_stellar_output",
-                    help="LAM1D output directory name under {lam1d_dir}/{run_name}/{rerun} (default: %(default)s)")
+parser.add_argument("--lam1d_run_dir", default="/lfs_pfs/Subaru/PFS/1d/lam1d/run29/20261102/brn_400_960_stellar_output",
+                    help="LAM1D output directory, {lam1d_root}/{run_name}/{rerun}/{output_dir} (default: %(default)s)")
 parser.add_argument("--drp2d_dir", default="/lfs_pfs/Subaru/PFS/data/datastore_20260226",
                     help="Butler repository for the corresponding 2D DRP data (default: %(default)s)")
+parser.add_argument("--collections", default="PFS/science/run29/coadd.20261102",
+                    help="Butler collection holding the coadds (default: %(default)s)")
+parser.add_argument("--combination", default="brn_run29",
+                    help="pfsCoadd combination, e.g. brn_run29, bmn_run29 (default: %(default)s)")
 parser.add_argument("--qa_output_dir", default=".",
                     help="directory where all QA outputs are saved, created if missing (default: current directory)")
 args = parser.parse_args()
 
-lam1d_dir  = args.lam1d_dir                          # root directory for LAM1D outputs
-run_name   = args.run_name                           # run name (e.g. S25, run29)
-rerun      = args.rerun                              # rerun date tag
-lam1d_output_dir = args.lam1d_output_dir             # exact LAM1D output directory name, such that: {lam1d_dir}/{run_name}/{rerun}/{lam1d_output_dir}
+lam1d_run_dir = os.path.normpath(args.lam1d_run_dir) # LAM1D output directory containing the {catid}_{obj_group} folders
 drp2d_dir   = args.drp2d_dir                         # Butler repository location for corresponding 2D data (2D DRP datastore)
+collections = args.collections                       # Butler collection holding the coadds
+combination = args.combination                       # pfsCoadd combination
 qa_output_dir = args.qa_output_dir                   # directory where all QA outputs are saved
 specz_catalog_path = "/home/sali/1dval/catalog/catalog_specz_master.csv"  # reference spec-z catalog (GALAXY/QSO)
 rv_catalog_path    = "/home/sali/1dval/catalog/catalog_rv_master_v1.csv"  # stellar RV catalog from 02_merge_catalog_rv.py
@@ -51,11 +48,17 @@ cat_rv_err_max = 5.0             # km/s; stars with a larger catalog RV error ar
 sky_target_type = 2              # targetType of sky fibres (removed from everything)
 
 # --- Step 2: Derived parameters ---
-run_dir     = os.path.join(lam1d_dir, run_name, rerun, lam1d_output_dir)
-run_tag     = f"{run_name}_{rerun}_{lam1d_output_dir}"
-collections = f"PFS/science/{run_name}/coadd.{rerun}"
-combination = f"{lam1d_output_dir.split('_')[0]}_{run_name}"
+if not os.path.isdir(lam1d_run_dir):
+    raise SystemExit(f"LAM1D output directory not found: {lam1d_run_dir}")
+run_dir     = lam1d_run_dir
+run_tag     = "_".join(run_dir.split(os.sep)[-3:])   # {run_name}_{rerun}_{output_dir}
 repo        = drp2d_dir
+print(f"LAM1D directory: {run_dir}\n"
+      f"Butler repo:     {repo}\n"
+      f"Collections:     {collections}\n"
+      f"Combination:     {combination}\n"
+      f"QA output dir:   {os.path.abspath(qa_output_dir)}\n"
+      f"Run tag:         {run_tag}\n")
 os.makedirs(qa_output_dir, exist_ok=True)
 lam1d_csv          = os.path.join(qa_output_dir, f"{run_tag}_all_lam1d.csv")
 galqso_matched_csv = os.path.join(qa_output_dir, f"{run_tag}_galqso_catalog_matched.csv")
@@ -85,15 +88,19 @@ def rasterize_figure(fig=None):
         artist.set_rasterized(True)
 
 
-# --- Step 3: Validate Butler repo and collections ---
-print("Validating Butler repo and collections...")
+# --- Step 3: Validate Butler repo, collections and combination ---
+print("Validating Butler repo, collections and combination...")
 try:
     butler = Butler(repo, collections=collections)
     _test = list(butler.registry.queryCollections(collections))
     if not _test:
         raise ValueError(f"Collections '{collections}' not found in repo '{repo}'")
-    print(f"Butler validation passed: repo and collections are accessible.\n")
-    del _test
+    _refs = butler.registry.queryDatasets("pfsCoadd", collections=collections,
+                                          dataId={"instrument": "PFS", "combination": combination})
+    if next(iter(_refs), None) is None:
+        raise ValueError(f"No pfsCoadd with combination '{combination}' in collections '{collections}'")
+    print(f"Butler validation passed: repo, collections and combination are accessible.\n")
+    del _test, _refs
 except Exception as e:
     raise SystemExit(f"\nButler validation FAILED — stopping execution.\nReason: {e}")
 

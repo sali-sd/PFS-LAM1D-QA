@@ -37,7 +37,8 @@ Summary statistics are printed to the terminal (or log file) as the script runs.
 ## Outputs
 
 All outputs are written to `--qa_output_dir` (default: the current directory) and named
-`{run_tag}_{objects}_{content}`, where `run_tag = {run_name}_{rerun}_{lam1d_output_dir}`.
+`{run_tag}_{objects}_{content}`, where `run_tag` joins the last three folders of `--lam1d_run_dir`
+with underscores (`.../run29/20261102/brn_400_960_stellar_output` gives `run29_20261102_brn_400_960_stellar_output`).
 
 | File | Contents |
 | --- | --- |
@@ -63,33 +64,39 @@ that is left out uses the value set in the script:
 
 | Option | Description |
 | --- | --- |
-| `--lam1d_dir` | Root directory for LAM1D outputs |
-| `--run_name` | Run name (e.g. `S25`, `run29`) |
-| `--rerun` | Rerun date tag |
-| `--lam1d_output_dir` | LAM1D output directory name, read from `{lam1d_dir}/{run_name}/{rerun}/{lam1d_output_dir}` |
+| `--lam1d_run_dir` | LAM1D output directory, `{lam1d_root}/{run_name}/{rerun}/{output_dir}`, containing the `{catid}_{obj_group}` folders |
 | `--drp2d_dir` | Butler repository for the corresponding 2D DRP data |
+| `--collections` | Butler collection holding the coadds (e.g. `PFS/science/run29/coadd.20261102`) |
+| `--combination` | `pfsCoadd` combination (e.g. `brn_run29`, `bmn_run29`) |
 | `--qa_output_dir` | Directory where all QA outputs are saved (created if missing) |
+
+The 1D side (`--lam1d_run_dir`) and the 2D side (`--drp2d_dir`, `--collections`, `--combination`) are set
+independently, so a LAM1D rerun can be paired with any coadd collection. The combination is the third part
+of the coadd file names in the datastore, e.g. `brn_run29` in
+`pfsCoadd_PFS_brn_run29_1006_1_PFS_science_run29_coadd_20261102_brn_....fits`.
 
 Example:
 
 ```bash
 python 1dQA.py \
-    --lam1d_dir /lfs_pfs/Subaru/PFS/1d/lam1d \
-    --run_name run29 \
-    --rerun 20260909 \
-    --lam1d_output_dir brn_400_960_stellar_output \
+    --lam1d_run_dir /lfs_pfs/Subaru/PFS/1d/lam1d/run29/20261102/brn_400_960_stellar_output \
     --drp2d_dir /lfs_pfs/Subaru/PFS/data/datastore_20260226 \
+    --collections PFS/science/run29/coadd.20261102 \
+    --combination brn_run29 \
     --qa_output_dir /path/to/qa_output
 ```
 
 To run in the background on a server and keep a log:
 
 ```bash
-nohup python 1dQA.py --run_name run29 --rerun 20260909 \
-    --lam1d_output_dir brn_400_960_stellar_output > 1dQA.log 2>&1 &
+nohup python 1dQA.py \
+    --lam1d_run_dir /lfs_pfs/Subaru/PFS/1d/lam1d/run29/20261102/brn_400_960_stellar_output \
+    --collections PFS/science/run29/coadd.20261102 \
+    --combination brn_run29 > 1dQA.log 2>&1 &
 ```
 
-Progress is written to the log as it happens. `python 1dQA.py --help` lists all options and their defaults.
+Progress is written to the log as it happens, starting with the directories, collection and combination
+being used. `python 1dQA.py --help` lists all options and their defaults.
 
 The catalog paths and QA limits are set in Step 1 at the top of [`1dQA.py`](1dQA.py), and normally
 stay the same between runs so that results are comparable:
@@ -104,5 +111,6 @@ v_limit     = 15.0                # km/s; max |Δv| for a STAR velocity match
 cat_rv_err_max = 5.0              # km/s; stars with a larger catalog RV error are left out
 ```
 
-The script validates the Butler repository and the collection `PFS/science/{run_name}/coadd.{rerun}`
-before processing, and exits with a clear error message if they are not accessible.
+Before processing, the script checks that the LAM1D directory exists, that the Butler repository and
+collection are accessible, and that the collection contains `pfsCoadd` data for the given combination.
+It exits within seconds with a clear error message if any of these fail.
